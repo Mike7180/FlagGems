@@ -288,9 +288,7 @@ def linear_tma_pipeline_kernel(
 
 
 def _tma_pipeline_config(M, N, K):
-    if M >= 4096 and N >= 4096:
-        block_m, block_n, block_k, stages = 256, 256, 64, 3
-    elif M >= 2048 and N >= 2048:
+    if M >= 2048 and N >= 2048:
         block_m, block_n, block_k, stages = 256, 128, 32, 5
     else:
         return None
