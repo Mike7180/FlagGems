@@ -378,10 +378,8 @@ def linear(input, weight, bias=None):
         else:
             bm, bn, bk, nw, ns, gm, xcg = 32, 32, 32, 4, 1, 8, False
     else:
-        if M >= 4096 and N >= 4096:
-            bm, bn, bk, nw, ns, gm, xcg = 256, 256, 64, 4, 3, 4, True
-        elif M >= 2048 and N >= 2048:
-            bm, bn, bk, nw, ns, gm, xcg = 256, 128, 32, 4, 5, 4, True
+        if M >= 2048:
+            bm, bn, bk, nw, ns, gm, xcg = 64, 64, 32, 4, 1, 4, True
         elif M >= 1024:
             bm, bn, bk, nw, ns, gm, xcg = 64, 32, 64, 4, 1, 4, False
         else:
