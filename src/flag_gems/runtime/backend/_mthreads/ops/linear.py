@@ -26,8 +26,15 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flag_gems.ops.linear import linear as default_linear
+from flag_gems.runtime import torch_device_fn
+
+try:
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle = None
 
 logger = logging.getLogger(
     f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}'
@@ -120,6 +127,220 @@ def _linear_kernel(
         tl.store(y_ptrs, acc.to(y_ptr.dtype.element_ty), mask=y_mask)
 
 
+_TMA_PIPELINE_NUM_WARPS = 16
+
+
+@triton.jit
+def _tma_linear_producer(
+    a_writer,
+    b_writer,
+    a_desc,
+    b_desc,
+    K: tl.constexpr,
+    pid_m,
+    pid_n,
+    block_m: tl.constexpr,
+    block_n: tl.constexpr,
+    block_k: tl.constexpr,
+):
+    offset_m = pid_m * block_m
+    offset_n = pid_n * block_n
+    k_tiles: tl.constexpr = tl.cdiv(K, block_k)
+    for k_iter in tl.range(0, k_tiles, num_stages=1):
+        offset_k = k_iter * block_k
+        a_slot = a_writer.acquire(k_iter)
+        b_slot = b_writer.acquire(k_iter)
+        tle.gpu.copy(
+            a_desc,
+            a_slot.a,
+            (block_m, block_k),
+            (offset_m, offset_k),
+        )
+        tle.gpu.copy(
+            b_desc,
+            b_slot.b,
+            (block_n, block_k),
+            (offset_n, offset_k),
+        )
+        a_writer.commit(k_iter)
+        b_writer.commit(k_iter)
+
+
+@triton.jit
+def _tma_linear_consumer(
+    a_reader,
+    b_reader,
+    c_ptr,
+    bias_ptr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    pid_m,
+    pid_n,
+    block_m: tl.constexpr,
+    block_n: tl.constexpr,
+    block_k: tl.constexpr,
+):
+    offs_m = tl.arange(0, block_m)
+    offs_n = tl.arange(0, block_n)
+    offs_k = tl.arange(0, block_k)
+    a_rows = tl.broadcast_to(offs_m[:, None], (block_m, block_k))
+    a_cols = tl.broadcast_to(offs_k[None, :], (block_m, block_k))
+    b_rows = tl.broadcast_to(offs_n[:, None], (block_n, block_k))
+    b_cols = tl.broadcast_to(offs_k[None, :], (block_n, block_k))
+    k_tiles: tl.constexpr = tl.cdiv(K, block_k)
+
+    acc = tl.zeros((block_m, block_n), dtype=tl.float32)
+    for k_iter in tl.range(0, k_tiles, num_stages=1):
+        a_wait = a_reader.wait(k_iter)
+        b_wait = b_reader.wait(k_iter)
+        a_loc = tle.gpu.local_ptr(a_wait.slot.a, (a_rows, a_cols))
+        b_loc = tle.gpu.local_ptr(b_wait.slot.b, (b_rows, b_cols))
+        a_tile = tl.load(a_loc)
+        b_tile = tl.load(b_loc)
+        acc = tl.dot(a_tile, tl.trans(b_tile, 1, 0), acc)
+        a_reader.release(k_iter)
+        b_reader.release(k_iter)
+
+    offset_m = pid_m * block_m + offs_m
+    offset_n = pid_n * block_n + offs_n
+    bias = tl.load(bias_ptr + offset_n, mask=offset_n < N, other=0.0)
+    acc = acc + bias[None, :]
+    mask = (offset_m[:, None] < M) & (offset_n[None, :] < N)
+    c_block_ptr = c_ptr + N * offset_m[:, None] + offset_n[None, :]
+    tl.store(c_block_ptr, acc.to(c_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def linear_tma_pipeline_kernel(
+    a_desc,
+    b_desc,
+    c_ptr,
+    bias_ptr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    block_m: tl.constexpr,
+    block_n: tl.constexpr,
+    block_k: tl.constexpr,
+    pipeline_stages: tl.constexpr,
+):
+    pid_n = tl.program_id(axis=0)
+    pid_m = tl.program_id(axis=1)
+
+    a_smem = tle.gpu.alloc(
+        (pipeline_stages, block_m, block_k),
+        dtype=c_ptr.dtype.element_ty,
+        scope=tle.gpu.smem,
+        nv_mma_shared_layout=True,
+    )
+    b_smem = tle.gpu.alloc(
+        (pipeline_stages, block_n, block_k),
+        dtype=c_ptr.dtype.element_ty,
+        scope=tle.gpu.smem,
+        nv_mma_shared_layout=True,
+    )
+    a_pipe = tle.pipe(
+        capacity=pipeline_stages, scope="cta", name="linear_tma_a", a=a_smem
+    )
+    b_pipe = tle.pipe(
+        capacity=pipeline_stages, scope="cta", name="linear_tma_b", b=b_smem
+    )
+
+    tle.gpu.warp_specialize(
+        [
+            (
+                _tma_linear_consumer,
+                (
+                    a_pipe.reader(),
+                    b_pipe.reader(),
+                    c_ptr,
+                    bias_ptr,
+                    M,
+                    N,
+                    K,
+                    pid_m,
+                    pid_n,
+                    block_m,
+                    block_n,
+                    block_k,
+                ),
+            ),
+            (
+                _tma_linear_producer,
+                (
+                    a_pipe.writer(),
+                    b_pipe.writer(),
+                    a_desc,
+                    b_desc,
+                    K,
+                    pid_m,
+                    pid_n,
+                    block_m,
+                    block_n,
+                    block_k,
+                ),
+            ),
+        ],
+        worker_num_warps=[4],
+        worker_num_regs=[24],
+    )
+
+
+def _tma_pipeline_config(M, N, K):
+    if M >= 4096 and N >= 4096:
+        block_m, block_n, block_k, stages = 256, 256, 64, 3
+    elif M >= 2048 and N >= 2048:
+        block_m, block_n, block_k, stages = 256, 128, 32, 5
+    else:
+        return None
+    if M % block_m or N % block_n or K % block_k:
+        return None
+    return block_m, block_n, block_k, stages
+
+
+def _is_tma_pipeline_compatible(x, weight, bias, M, N, K):
+    if tle is None:
+        return False
+    if x.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if not x.is_contiguous() or not weight.is_contiguous():
+        return False
+    if _tma_pipeline_config(M, N, K) is None:
+        return False
+    if bias is not None and (
+        bias.dim() != 1
+        or bias.shape[0] != N
+        or bias.dtype != x.dtype
+        or not bias.is_contiguous()
+    ):
+        return False
+    return True
+
+
+def _linear_tma_pipeline(x, weight, bias_ptr, y, M, N, K):
+    block_m, block_n, block_k, stages = _tma_pipeline_config(M, N, K)
+    desc_a = TensorDescriptor.from_tensor(x, [block_m, block_k])
+    desc_b = TensorDescriptor.from_tensor(weight, [block_n, block_k])
+    grid = (triton.cdiv(N, block_n), triton.cdiv(M, block_m), 1)
+    with torch_device_fn.device(x.device):
+        linear_tma_pipeline_kernel[grid](
+            desc_a,
+            desc_b,
+            y,
+            bias_ptr,
+            M,
+            N,
+            K,
+            block_m,
+            block_n,
+            block_k,
+            stages,
+            num_warps=_TMA_PIPELINE_NUM_WARPS,
+            num_stages=stages,
+        )
+
+
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 
 
@@ -187,6 +408,10 @@ def linear(input, weight, bias=None):
         b = torch.zeros(N, device=input.device, dtype=input.dtype)
     else:
         b = bias
+
+    if _is_tma_pipeline_compatible(x, weight, bias, M, N, K):
+        _linear_tma_pipeline(x, weight, b, y, M, N, K)
+        return out
 
     grid = (triton.cdiv(M, bm) * triton.cdiv(N, bn),)
     _linear_kernel[grid](
