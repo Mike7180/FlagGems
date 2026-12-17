@@ -183,22 +183,19 @@ def _tma_linear_consumer(
 ):
     offs_m = tl.arange(0, block_m)
     offs_n = tl.arange(0, block_n)
-    offs_k = tl.arange(0, block_k)
-    a_rows = tl.broadcast_to(offs_m[:, None], (block_m, block_k))
-    a_cols = tl.broadcast_to(offs_k[None, :], (block_m, block_k))
-    b_rows = tl.broadcast_to(offs_n[:, None], (block_n, block_k))
-    b_cols = tl.broadcast_to(offs_k[None, :], (block_n, block_k))
     k_tiles: tl.constexpr = tl.cdiv(K, block_k)
 
     acc = tl.zeros((block_m, block_n), dtype=tl.float32)
     for k_iter in tl.range(0, k_tiles, num_stages=1):
         a_wait = a_reader.wait(k_iter)
         b_wait = b_reader.wait(k_iter)
-        a_loc = tle.gpu.local_ptr(a_wait.slot.a, (a_rows, a_cols))
-        b_loc = tle.gpu.local_ptr(b_wait.slot.b, (b_rows, b_cols))
-        a_tile = tl.load(a_loc)
-        b_tile = tl.load(b_loc)
-        acc = tl.dot(a_tile, tl.trans(b_tile, 1, 0), acc)
+        acc = tle.gpu.wgmma(
+            a_wait.slot.a,
+            b_wait.slot.b,
+            acc,
+            trans_b=True,
+        )
+        acc = tle.gpu.wgmma_wait(0, acc)
         a_reader.release(k_iter)
         b_reader.release(k_iter)
 
@@ -288,7 +285,9 @@ def linear_tma_pipeline_kernel(
 
 
 def _tma_pipeline_config(M, N, K):
-    if M >= 2048 and N >= 2048:
+    if M >= 4096 and N >= 4096:
+        block_m, block_n, block_k, stages = 256, 256, 64, 3
+    elif M >= 2048 and N >= 2048:
         block_m, block_n, block_k, stages = 256, 128, 32, 5
     else:
         return None
